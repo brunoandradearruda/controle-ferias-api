@@ -7,6 +7,7 @@ import lombok.Getter;
 import lombok.Setter;
 
 import java.time.LocalDate;
+import java.time.YearMonth;
 import java.time.format.DateTimeFormatter;
 import java.util.ArrayList;
 import java.util.List;
@@ -73,6 +74,11 @@ public class PeriodoAquisitivo {
         return "N/A";
     }
 
+    private LocalDate dataSegura(int ano, int mes, int dia) {
+        int ultimoDiaMes = YearMonth.of(ano, mes).lengthOfMonth();
+        return LocalDate.of(ano, mes, Math.min(dia, ultimoDiaMes));
+    }
+
     @Transient
     @JsonProperty("descricaoAquisitiva")
     public String getDescricaoAquisitiva() {
@@ -82,8 +88,8 @@ public class PeriodoAquisitivo {
         int mes = this.servidor.getDataAdmissao().getMonthValue();
         int dia = this.servidor.getDataAdmissao().getDayOfMonth();
 
-        LocalDate inicioAq = LocalDate.of(this.anoReferencia - 1, mes, dia);
-        LocalDate fimAq = LocalDate.of(this.anoReferencia, mes, dia).minusDays(1);
+        LocalDate inicioAq = dataSegura(this.anoReferencia - 1, mes, dia);
+        LocalDate fimAq = dataSegura(this.anoReferencia, mes, dia).minusDays(1);
 
         DateTimeFormatter fmt = DateTimeFormatter.ofPattern("dd/MM/yyyy");
         return String.format("Ref: %d/%d (%s a %s)",
@@ -99,7 +105,7 @@ public class PeriodoAquisitivo {
         int mes = this.servidor.getDataAdmissao().getMonthValue();
         int dia = this.servidor.getDataAdmissao().getDayOfMonth();
 
-        LocalDate inicioConc = LocalDate.of(this.anoReferencia, mes, dia);
+        LocalDate inicioConc = dataSegura(this.anoReferencia, mes, dia);
         return inicioConc.format(DateTimeFormatter.ofPattern("dd/MM/yyyy"));
     }
 
@@ -113,7 +119,7 @@ public class PeriodoAquisitivo {
         int dia = this.servidor.getDataAdmissao().getDayOfMonth();
 
         // Concessivo dura exatos 24 meses após a aquisição (Art. 79, § 2º)
-        LocalDate fimConc = LocalDate.of(this.anoReferencia + 2, mes, dia).minusDays(1);
+        LocalDate fimConc = dataSegura(this.anoReferencia + 2, mes, dia).minusDays(1);
         return fimConc.format(DateTimeFormatter.ofPattern("dd/MM/yyyy"));
     }
 
@@ -143,7 +149,7 @@ public class PeriodoAquisitivo {
         int dia = this.servidor.getDataAdmissao().getDayOfMonth();
 
         // Fim da Aquisição
-        LocalDate fimAq = LocalDate.of(this.anoReferencia, mes, dia).minusDays(1);
+        LocalDate fimAq = this.dataFim != null ? this.dataFim : dataSegura(this.anoReferencia, mes, dia).minusDays(1);
 
         // 23º mês após o Fim da Aquisição (Alerta do § 3º)
         LocalDate dataAlerta = fimAq.plusMonths(23);

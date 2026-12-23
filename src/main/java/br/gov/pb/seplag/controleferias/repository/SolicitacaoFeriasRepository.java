@@ -24,7 +24,7 @@ public interface SolicitacaoFeriasRepository extends JpaRepository<SolicitacaoFe
             "WHERE s.periodoAquisitivo.servidor.id = :servidorId " +
             "AND s.periodoAquisitivo.dataInicio = :inicio " +
             "AND s.periodoAquisitivo.dataFim = :fim " +
-            "AND s.status NOT IN ('REJEITADA', 'CANCELADA')")
+            "AND s.status NOT IN ('REJEITADA', 'REJEITADO', 'CANCELADA', 'INTERROMPIDA')")
     Integer sumDiasGozadosPorPeriodo(
             @Param("servidorId") Long servidorId,
             @Param("inicio") LocalDate inicio,

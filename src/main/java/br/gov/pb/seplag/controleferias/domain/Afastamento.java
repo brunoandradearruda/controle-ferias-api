@@ -35,6 +35,12 @@ public class Afastamento {
     @Column(nullable = false)
     private Integer quantidadeDias;
 
+    @Column(name = "numero_pbdoc", length = 100)
+    private String numeroPbdoc;
+
+    @Column(columnDefinition = "TEXT")
+    private String justificativa;
+
     // Método que calcula os dias automaticamente antes de salvar
     @PrePersist
     @PreUpdate

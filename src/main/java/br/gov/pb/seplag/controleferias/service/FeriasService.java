@@ -5,6 +5,7 @@ import br.gov.pb.seplag.controleferias.domain.PeriodoAquisitivo;
 import br.gov.pb.seplag.controleferias.domain.Servidor;
 import br.gov.pb.seplag.controleferias.domain.SolicitacaoFerias;
 import br.gov.pb.seplag.controleferias.dto.AlertaFeriasDTO;
+import br.gov.pb.seplag.controleferias.dto.SolicitacaoFeriasUpdateRequest;
 import br.gov.pb.seplag.controleferias.repository.PeriodoAquisitivoRepository;
 import br.gov.pb.seplag.controleferias.repository.SolicitacaoFeriasRepository;
 import lombok.RequiredArgsConstructor;
@@ -19,22 +20,47 @@ public class FeriasService {
 
     private final PeriodoAquisitivoRepository periodoRepository;
     private final SolicitacaoFeriasRepository solicitacaoRepository;
+    private final AuditoriaService auditoriaService;
 
     /**
      * Regra de Negócio Central: Fracionamento de Férias, Indenização e Controle de Saldo
      */
     @Transactional
     public SolicitacaoFerias solicitarFracionamento(Long periodoId, SolicitacaoFerias novaSolicitacao, boolean isRetroativo) {
+        return solicitarFracionamento(periodoId, novaSolicitacao, isRetroativo, false);
+    }
+
+    @Transactional
+    public SolicitacaoFerias solicitarFracionamento(
+            Long periodoId,
+            SolicitacaoFerias novaSolicitacao,
+            boolean isRetroativo,
+            boolean ignorarOrdemFifo) {
 
         PeriodoAquisitivo periodo = periodoRepository.findById(periodoId)
                 .orElseThrow(() -> new IllegalArgumentException("Período Aquisitivo não encontrado."));
+
+        // Normaliza o chefe imediato anuente (opcional — Portaria SEPLAG nº 052/2022, Art. 4º, §1º)
+        novaSolicitacao.setChefeImediato(normalizarChefeImediato(novaSolicitacao.getChefeImediato()));
 
         // Garante que a modalidade não venha nula (Fallback de segurança)
         if (novaSolicitacao.getModalidade() == null) {
             novaSolicitacao.setModalidade(ModalidadeFerias.GOZO);
         }
 
+        if (novaSolicitacao.getDiasSolicitados() == null || novaSolicitacao.getDiasSolicitados() < 1) {
+            throw new IllegalArgumentException("A quantidade de dias solicitados deve ser maior que zero.");
+        }
+
+        if (novaSolicitacao.getNumeroPbdoc() != null) {
+            novaSolicitacao.setNumeroPbdoc(novaSolicitacao.getNumeroPbdoc().trim().toUpperCase());
+        }
+
         boolean isGozo = novaSolicitacao.getModalidade() == ModalidadeFerias.GOZO;
+
+        if (isGozo && novaSolicitacao.getDataInicioGozo() == null) {
+            throw new IllegalArgumentException("A data de início do gozo é obrigatória para férias na modalidade GOZO.");
+        }
 
         // ---> NOVA REGRA: Só bloqueia datas passadas se o modo Histórico estiver DESLIGADO e for GOZO <---
         if (isGozo && !isRetroativo && novaSolicitacao.getDataInicioGozo().isBefore(java.time.LocalDate.now())) {
@@ -43,9 +69,16 @@ public class FeriasService {
 
         Servidor servidor = periodo.getServidor();
 
+        if (servidor != null && !Boolean.TRUE.equals(servidor.getAtivo()) && !isRetroativo) {
+            throw new IllegalArgumentException(
+                    "Operação Bloqueada: Não é possível agendar férias para um servidor desligado/inativo."
+            );
+        }
+
         // ========================================================================
-        // ---> TRAVA FIFO (PRIORIDADE DO MAIS ANTIGO) <---
+        // ---> TRAVA FIFO (PRIORIDADE DO MAIS ANTIGO) COM EXCEÇÃO AUDITADA <---
         // ========================================================================
+        boolean bypassFifoAplicado = false;
         if (servidor != null) {
             boolean possuiPeriodoPendente = periodoRepository.existsPeriodoMaisAntigoComSaldo(
                     servidor.getId(),
@@ -53,10 +86,14 @@ public class FeriasService {
             );
 
             if (possuiPeriodoPendente) {
-                throw new IllegalArgumentException(
-                        "Operação Bloqueada: O servidor ainda possui saldo em um período aquisitivo mais antigo. " +
-                                "É obrigatório zerar o saldo dos períodos anteriores antes de utilizar este."
-                );
+                if (ignorarOrdemFifo || isRetroativo) {
+                    bypassFifoAplicado = true;
+                } else {
+                    throw new IllegalArgumentException(
+                            "Operação Bloqueada: O servidor ainda possui saldo em um período aquisitivo mais antigo. " +
+                                    "Zere o saldo anterior ou autorize a liberação excepcional da ordem FIFO para regularização histórica posterior."
+                    );
+                }
             }
         }
 
@@ -142,6 +179,11 @@ public class FeriasService {
                         "Pelo Art. 80 do Estatuto, servidores que operam Raios X devem gozar/indenizar obrigatoriamente 20 dias por semestre."
                 );
             }
+            if (Boolean.TRUE.equals(novaSolicitacao.getAbonoPecuniario())) {
+                throw new IllegalArgumentException(
+                        "Operadores de Raios X (Art. 80) não podem converter férias em abono pecuniário de 1/3."
+                );
+            }
         }
 
         // Verifica se há saldo suficiente
@@ -157,8 +199,8 @@ public class FeriasService {
 
         novaSolicitacao.setPeriodoAquisitivo(periodo);
 
-        // Define o abono falso caso não tenha vindo no payload
-        if (novaSolicitacao.getAbonoPecuniario() == null) {
+        // Abono pecuniário (1/3) só se aplica à modalidade GOZO
+        if (!isGozo || novaSolicitacao.getAbonoPecuniario() == null) {
             novaSolicitacao.setAbonoPecuniario(false);
         }
 
@@ -171,7 +213,36 @@ public class FeriasService {
         }
 
         periodoRepository.save(periodo);
-        return solicitacaoRepository.save(novaSolicitacao);
+        SolicitacaoFerias salva = solicitacaoRepository.save(novaSolicitacao);
+
+        String nomeSrv = periodo.getServidor() != null ? periodo.getServidor().getNome() : "Servidor";
+        String matSrv = periodo.getServidor() != null ? periodo.getServidor().getMatricula() : "-";
+        String notaFifo = bypassFifoAplicado
+                ? (isRetroativo
+                    ? " | Exceção FIFO: lançamento histórico fora de ordem"
+                    : " | Exceção FIFO: autorizada (períodos anteriores pendentes de regularização)")
+                : "";
+        registrarAuditoria(
+                "FERIAS",
+                isRetroativo ? "REGISTRAR_HISTORICO_FERIAS" : "CRIAR_SOLICITACAO",
+                "SolicitacaoFerias",
+                salva.getId(),
+                String.format("%s de %dd (%s) para %s (MAT %s)",
+                        isRetroativo ? "Registro histórico" : "Agendamento",
+                        salva.getDiasSolicitados(),
+                        salva.getModalidade(),
+                        nomeSrv,
+                        matSrv),
+                String.format("Ref: %d | Início: %s | PBDOC: %s | Chefia: %s | Status: %s%s",
+                        periodo.getAnoReferencia(),
+                        salva.getDataInicioGozo() != null ? salva.getDataInicioGozo() : "N/A",
+                        salva.getNumeroPbdoc() != null ? salva.getNumeroPbdoc() : "-",
+                        salva.getChefeImediato() != null ? salva.getChefeImediato() : "-",
+                        salva.getStatus(),
+                        notaFifo)
+        );
+
+        return salva;
     }
 
     /**
@@ -189,8 +260,61 @@ public class FeriasService {
         SolicitacaoFerias solicitacao = solicitacaoRepository.findById(id)
                 .orElseThrow(() -> new IllegalArgumentException("Solicitação não encontrada."));
 
+        String statusAtual = solicitacao.getStatus();
+        if (!"PENDENTE_CHEFIA".equals(statusAtual) && !"PENDENTE".equals(statusAtual)) {
+            throw new IllegalArgumentException(
+                    "Apenas solicitações pendentes podem ser aprovadas. Status atual: " + statusAtual
+            );
+        }
+
         solicitacao.setStatus("APROVADA");
         solicitacaoRepository.save(solicitacao);
+
+        registrarAuditoria(
+                "FERIAS",
+                "APROVAR_SOLICITACAO",
+                "SolicitacaoFerias",
+                solicitacao.getId(),
+                descreverSolicitacao("Aprovada solicitação", solicitacao),
+                "PBDOC: " + (solicitacao.getNumeroPbdoc() != null ? solicitacao.getNumeroPbdoc() : "-")
+        );
+    }
+
+    /**
+     * Regra de Negócio: Aprovação em Lote de solicitações pendentes (transacional)
+     */
+    @Transactional
+    public int aprovarEmLote(List<Long> solicitacaoIds) {
+        if (solicitacaoIds == null || solicitacaoIds.isEmpty()) {
+            throw new IllegalArgumentException("Selecione ao menos uma solicitação pendente para aprovar.");
+        }
+
+        List<SolicitacaoFerias> solicitacoes = solicitacaoRepository.findAllById(solicitacaoIds);
+        if (solicitacoes.isEmpty()) {
+            throw new IllegalArgumentException("Nenhuma solicitação válida encontrada para aprovação.");
+        }
+
+        for (SolicitacaoFerias sol : solicitacoes) {
+            String statusAtual = sol.getStatus();
+            if (!"PENDENTE_CHEFIA".equals(statusAtual) && !"PENDENTE".equals(statusAtual)) {
+                throw new IllegalArgumentException(
+                        "A solicitação #" + sol.getId() + " não está pendente (status atual: " + statusAtual + ")."
+                );
+            }
+            sol.setStatus("APROVADA");
+        }
+
+        solicitacaoRepository.saveAll(solicitacoes);
+
+        registrarAuditoria(
+                "FERIAS",
+                "APROVAR_LOTE",
+                "SolicitacaoFerias",
+                null,
+                "Aprovação em lote de " + solicitacoes.size() + " solicitação(ões) de férias",
+                "IDs aprovados: " + solicitacoes.stream().map(s -> String.valueOf(s.getId())).toList()
+        );
+        return solicitacoes.size();
     }
 
     /**
@@ -201,6 +325,13 @@ public class FeriasService {
         SolicitacaoFerias solicitacao = solicitacaoRepository.findById(id)
                 .orElseThrow(() -> new IllegalArgumentException("Solicitação não encontrada."));
 
+        String statusAtual = solicitacao.getStatus();
+        if (!"PENDENTE_CHEFIA".equals(statusAtual) && !"PENDENTE".equals(statusAtual)) {
+            throw new IllegalArgumentException(
+                    "Apenas solicitações pendentes podem ser rejeitadas. Status atual: " + statusAtual
+            );
+        }
+
         solicitacao.setStatus("REJEITADA");
 
         // Devolve de forma direta os dias solicitados de volta ao saldo
@@ -209,6 +340,15 @@ public class FeriasService {
 
         periodoRepository.save(periodo);
         solicitacaoRepository.save(solicitacao);
+
+        registrarAuditoria(
+                "FERIAS",
+                "REJEITAR_SOLICITACAO",
+                "SolicitacaoFerias",
+                solicitacao.getId(),
+                descreverSolicitacao("Rejeitada solicitação", solicitacao),
+                "Saldo restituído: +" + solicitacao.getDiasSolicitados() + "d | Novo saldo do período: " + periodo.getSaldoDias() + "d"
+        );
     }
 
     public List<SolicitacaoFerias> listarTodasGerais() {
@@ -216,10 +356,22 @@ public class FeriasService {
     }
 
     /**
-     * Regra de Negócio: Interrupção de Férias (Art. 81)
+     * Regra de Negócio: Interrupção de Férias (Art. 81) — sobrecarga padrão usando a data de hoje
      */
     @Transactional
-    public void interromper(Long id) {
+    public SolicitacaoFerias interromper(Long id) {
+        return interromper(id, null, null, null);
+    }
+
+    /**
+     * Regra de Negócio: Interrupção de Férias (Art. 81) com rastreabilidade completa
+     */
+    @Transactional
+    public SolicitacaoFerias interromper(
+            Long id,
+            java.time.LocalDate dataInterrupcaoInformada,
+            String motivoInterrupcao,
+            String pbdocInterrupcao) {
         SolicitacaoFerias solicitacao = solicitacaoRepository.findById(id)
                 .orElseThrow(() -> new IllegalArgumentException("Solicitação não encontrada."));
 
@@ -231,35 +383,77 @@ public class FeriasService {
             throw new IllegalArgumentException("Férias convertidas em indenização pecuniária não podem ser interrompidas.");
         }
 
-        java.time.LocalDate hoje = java.time.LocalDate.now();
+        java.time.LocalDate dataRef = dataInterrupcaoInformada != null
+                ? dataInterrupcaoInformada
+                : java.time.LocalDate.now();
         java.time.LocalDate dataInicio = solicitacao.getDataInicioGozo();
         int diasSolicitados = solicitacao.getDiasSolicitados();
-        java.time.LocalDate dataFim = dataInicio.plusDays(diasSolicitados);
+        java.time.LocalDate dataRetornoOriginal = dataInicio.plusDays(diasSolicitados);
 
-        // Se a data de hoje já passou do fim das férias, não dá mais pra interromper
-        if (hoje.isAfter(dataFim) || hoje.isEqual(dataFim)) {
-            throw new IllegalArgumentException("Estas férias já terminaram e não podem ser interrompidas.");
+        // Se a data de interrupção já atingiu ou ultrapassou o término das férias, não há dias a interromper
+        if (!dataRef.isBefore(dataRetornoOriginal)) {
+            throw new IllegalArgumentException("Estas férias já terminaram nesta data e não podem ser interrompidas.");
         }
 
+        int diasEfetivamenteGozados;
         int diasRestantesParaDevolver;
 
         // Se interrompeu ANTES de começar ou no exato primeiro dia
-        if (hoje.isBefore(dataInicio) || hoje.isEqual(dataInicio)) {
+        if (!dataRef.isAfter(dataInicio)) {
+            diasEfetivamenteGozados = 0;
             diasRestantesParaDevolver = diasSolicitados;
         } else {
-            // Se interrompeu no MEIO das férias, calcula os dias que ele efetivamente ficou em casa
-            long diasUsados = java.time.temporal.ChronoUnit.DAYS.between(dataInicio, hoje);
-            diasRestantesParaDevolver = diasSolicitados - (int) diasUsados;
+            // Se interrompeu no MEIO das férias, calcula os dias efetivamente usufruídos até a véspera do retorno
+            diasEfetivamenteGozados = (int) java.time.temporal.ChronoUnit.DAYS.between(dataInicio, dataRef);
+            diasRestantesParaDevolver = diasSolicitados - diasEfetivamenteGozados;
         }
 
-        // Muda o status e devolve o saldo parcial ou total
+        // Registra status, metadados da interrupção e devolve o saldo parcial ou total
         solicitacao.setStatus("INTERROMPIDA");
+        solicitacao.setDataInterrupcao(dataRef);
+        solicitacao.setDiasEfetivamenteGozados(diasEfetivamenteGozados);
+        solicitacao.setDiasDevolvidos(diasRestantesParaDevolver);
+        solicitacao.setMotivoInterrupcao(
+                motivoInterrupcao != null && !motivoInterrupcao.isBlank() ? motivoInterrupcao.trim() : null
+        );
+        solicitacao.setPbdocInterrupcao(
+                pbdocInterrupcao != null && !pbdocInterrupcao.isBlank() ? pbdocInterrupcao.trim().toUpperCase() : null
+        );
 
         PeriodoAquisitivo periodo = solicitacao.getPeriodoAquisitivo();
         periodo.setSaldoDias(periodo.getSaldoDias() + diasRestantesParaDevolver);
 
         periodoRepository.save(periodo);
-        solicitacaoRepository.save(solicitacao);
+        SolicitacaoFerias salva = solicitacaoRepository.save(solicitacao);
+
+        registrarAuditoria(
+                "FERIAS",
+                "INTERROMPER_ART81",
+                "SolicitacaoFerias",
+                salva.getId(),
+                descreverSolicitacao("Interrupção Art. 81", salva),
+                String.format("Corte em %s | Gozados: %dd | Devolvidos: +%dd | PBDOC Ato: %s | Motivo: %s",
+                        salva.getDataInterrupcao(),
+                        salva.getDiasEfetivamenteGozados(),
+                        salva.getDiasDevolvidos(),
+                        salva.getPbdocInterrupcao() != null ? salva.getPbdocInterrupcao() : "-",
+                        salva.getMotivoInterrupcao() != null ? salva.getMotivoInterrupcao() : "-")
+        );
+
+        return salva;
+    }
+
+    private void registrarAuditoria(String modulo, String acao, String entidade, Long entidadeId, String resumo, String detalhes) {
+        if (auditoriaService != null) {
+            auditoriaService.registrar(modulo, acao, entidade, entidadeId, resumo, detalhes);
+        }
+    }
+
+    private String descreverSolicitacao(String prefixo, SolicitacaoFerias s) {
+        Servidor srv = s.getPeriodoAquisitivo() != null ? s.getPeriodoAquisitivo().getServidor() : null;
+        String nome = srv != null && srv.getNome() != null ? srv.getNome() : "Servidor";
+        String mat = srv != null && srv.getMatricula() != null ? srv.getMatricula() : "-";
+        return String.format("%s #%d (%dd) — %s (MAT %s)", prefixo, s.getId(), s.getDiasSolicitados(), nome, mat);
     }
 
     // Lembre-se de importar o AlertaFeriasDTO no topo do arquivo!
@@ -275,21 +469,22 @@ public class FeriasService {
 
         for (PeriodoAquisitivo p : pendentes) {
             Servidor servidor = p.getServidor();
-            if (servidor == null) continue;
+            if (servidor == null || !Boolean.TRUE.equals(servidor.getAtivo())) continue;
 
-            // 1. O teto absoluto: 12 meses após o fim do período aquisitivo
-            java.time.LocalDate dataLimiteAbsoluta = p.getDataFim().plusMonths(12);
+            // Alinhado ao Art. 79 (§ 2º e § 3º - LC 58/2003):
+            // 1. O teto absoluto: 24 meses após o fim do período aquisitivo
+            java.time.LocalDate dataLimiteAbsoluta = p.getDataFim().plusMonths(24);
 
-            // 2. A entrada na zona de risco: 11 meses após o fim (início do 23º mês)
-            java.time.LocalDate dataEntradaRisco = p.getDataFim().plusMonths(11);
+            // 2. A entrada na zona de risco: 23 meses após o fim da aquisição (23º mês concessivo)
+            java.time.LocalDate dataEntradaRisco = p.getDataFim().plusMonths(23);
 
             String nivelRisco = null;
 
             if (hoje.isAfter(dataLimiteAbsoluta) || hoje.isEqual(dataLimiteAbsoluta)) {
-                // Já passou dos 24 meses (Teto estourado)
+                // Já atingiu ou ultrapassou o limite legal de 24 meses
                 nivelRisco = "VERMELHO";
             } else if (hoje.isAfter(dataEntradaRisco) || hoje.isEqual(dataEntradaRisco)) {
-                // Entrou no 23º mês (Última chamada para não estourar o limite)
+                // Entrou no 23º mês concessivo (concessão compulsória iminente)
                 nivelRisco = "AMARELO";
             }
 
@@ -318,5 +513,154 @@ public class FeriasService {
         return alertas;
     }
 
+    /**
+     * Edição controlada e auditada de solicitações ainda pendentes de aprovação.
+     * Revalida todas as regras estatutárias (Art. 79, Art. 80, choques de data e saldo).
+     */
+    @Transactional
+    public SolicitacaoFerias editarPendente(Long id, SolicitacaoFeriasUpdateRequest request) {
+        SolicitacaoFerias solicitacao = solicitacaoRepository.findById(id)
+                .orElseThrow(() -> new IllegalArgumentException("Solicitação não encontrada."));
+
+        String statusAtual = solicitacao.getStatus();
+        if (!"PENDENTE_CHEFIA".equals(statusAtual) && !"PENDENTE".equals(statusAtual)) {
+            throw new IllegalArgumentException(
+                    "Apenas solicitações pendentes de aprovação podem ser editadas. Status atual: " + statusAtual
+            );
+        }
+
+        PeriodoAquisitivo periodo = solicitacao.getPeriodoAquisitivo();
+        if (periodo == null) {
+            throw new IllegalArgumentException("Período aquisitivo vinculado não encontrado.");
+        }
+
+        Servidor servidor = periodo.getServidor();
+        if (servidor != null && !Boolean.TRUE.equals(servidor.getAtivo())) {
+            throw new IllegalArgumentException("Não é possível editar solicitação de servidor desligado/inativo.");
+        }
+
+        boolean isGozo = solicitacao.getModalidade() == null || solicitacao.getModalidade() == ModalidadeFerias.GOZO;
+        int novosDias = request.diasSolicitados();
+        int diasAnteriores = solicitacao.getDiasSolicitados() != null ? solicitacao.getDiasSolicitados() : 0;
+
+        if (isGozo && request.dataInicioGozo() == null) {
+            throw new IllegalArgumentException("A data de início do gozo é obrigatória.");
+        }
+
+        java.time.format.DateTimeFormatter formatter = java.time.format.DateTimeFormatter.ofPattern("dd/MM/yyyy");
+
+        if (isGozo) {
+            java.time.LocalDate novaDataInicio = request.dataInicioGozo();
+            if (novaDataInicio.isBefore(java.time.LocalDate.now())) {
+                throw new IllegalArgumentException("A nova data de início das férias não pode estar no passado.");
+            }
+            if (periodo.getDataFim() != null) {
+                java.time.LocalDate dataAquisicaoDireito = periodo.getDataFim().plusDays(1);
+                if (novaDataInicio.isBefore(dataAquisicaoDireito)) {
+                    throw new IllegalArgumentException(
+                            "Operação Bloqueada: O direito a estas férias só nasce em "
+                                    + dataAquisicaoDireito.format(formatter) + "."
+                    );
+                }
+                java.time.LocalDate dataLimiteMaxima = periodo.getDataFim().plusMonths(24);
+                if (novaDataInicio.isAfter(dataLimiteMaxima)) {
+                    throw new IllegalArgumentException(
+                            "Operação Bloqueada: A data excede o limite legal de 24 meses (Art. 79) — até "
+                                    + dataLimiteMaxima.format(formatter) + "."
+                    );
+                }
+            }
+
+            // Choque de datas (ignorando a própria solicitação em edição)
+            if (servidor != null) {
+                java.time.LocalDate novaDataFim = novaDataInicio.plusDays(novosDias - 1);
+                List<SolicitacaoFerias> feriasAtivas = solicitacaoRepository
+                        .findByPeriodoAquisitivoServidorIdAndStatusNotIn(
+                                servidor.getId(),
+                                List.of("REJEITADA", "INTERROMPIDA")
+                        );
+                for (SolicitacaoFerias outra : feriasAtivas) {
+                    if (id.equals(outra.getId()) || outra.getModalidade() == ModalidadeFerias.INDENIZACAO
+                            || outra.getDataInicioGozo() == null) {
+                        continue;
+                    }
+                    java.time.LocalDate iniOutra = outra.getDataInicioGozo();
+                    java.time.LocalDate fimOutra = iniOutra.plusDays(outra.getDiasSolicitados() - 1);
+                    if (!novaDataInicio.isAfter(fimOutra) && !novaDataFim.isBefore(iniOutra)) {
+                        throw new IllegalArgumentException(
+                                String.format("Choque de datas: O servidor já possui outra parcela de %s a %s.",
+                                        iniOutra.format(formatter), fimOutra.format(formatter))
+                        );
+                    }
+                }
+            }
+        }
+
+        // Art. 80 (Raios X)
+        if (servidor != null && Boolean.TRUE.equals(servidor.getOperadorRaioX())) {
+            if (novosDias != 20) {
+                throw new IllegalArgumentException(
+                        "Pelo Art. 80 do Estatuto, operadores de Raios X devem solicitar obrigatoriamente 20 dias."
+                );
+            }
+            if (Boolean.TRUE.equals(request.abonoPecuniario())) {
+                throw new IllegalArgumentException(
+                        "Operadores de Raios X (Art. 80) não podem optar por abono pecuniário de 1/3."
+                );
+            }
+        }
+
+        int saldoDisponivel = (periodo.getSaldoDias() != null ? periodo.getSaldoDias() : 0) + diasAnteriores;
+        if (novosDias > saldoDisponivel) {
+            throw new IllegalArgumentException(
+                    "Saldo insuficiente no período para esta alteração. Máximo disponível: " + saldoDisponivel + " dia(s)."
+            );
+        }
+
+        String antes = String.format("Início: %s | Dias: %dd | PBDOC: %s | Chefia: %s | Abono: %s",
+                solicitacao.getDataInicioGozo() != null ? solicitacao.getDataInicioGozo() : "N/A",
+                diasAnteriores,
+                solicitacao.getNumeroPbdoc() != null ? solicitacao.getNumeroPbdoc() : "-",
+                solicitacao.getChefeImediato() != null ? solicitacao.getChefeImediato() : "-",
+                Boolean.TRUE.equals(solicitacao.getAbonoPecuniario()) ? "Sim" : "Não");
+
+        periodo.setSaldoDias(saldoDisponivel - novosDias);
+        solicitacao.setDataInicioGozo(isGozo ? request.dataInicioGozo() : null);
+        solicitacao.setDiasSolicitados(novosDias);
+        solicitacao.setAbonoPecuniario(isGozo && Boolean.TRUE.equals(request.abonoPecuniario()));
+        solicitacao.setNumeroPbdoc(request.numeroPbdoc().trim().toUpperCase());
+        solicitacao.setChefeImediato(normalizarChefeImediato(request.chefeImediato()));
+
+        periodoRepository.save(periodo);
+        SolicitacaoFerias salva = solicitacaoRepository.save(solicitacao);
+
+        String depois = String.format("Início: %s | Dias: %dd | PBDOC: %s | Chefia: %s | Abono: %s",
+                salva.getDataInicioGozo() != null ? salva.getDataInicioGozo() : "N/A",
+                salva.getDiasSolicitados(),
+                salva.getNumeroPbdoc(),
+                salva.getChefeImediato() != null ? salva.getChefeImediato() : "-",
+                Boolean.TRUE.equals(salva.getAbonoPecuniario()) ? "Sim" : "Não");
+
+        registrarAuditoria(
+                "FERIAS",
+                "EDITAR_SOLICITACAO",
+                "SolicitacaoFerias",
+                salva.getId(),
+                String.format("Solicitação pendente editada: %s (MAT %s)",
+                        servidor != null ? servidor.getNome() : "Servidor",
+                        servidor != null ? servidor.getMatricula() : "-"),
+                "Antes [" + antes + "] → Depois [" + depois + "]"
+        );
+
+        return salva;
+    }
+
+    private String normalizarChefeImediato(String chefeImediato) {
+        if (chefeImediato == null) {
+            return null;
+        }
+        String limpo = chefeImediato.trim().replaceAll("\\s+", " ").toUpperCase();
+        return limpo.isEmpty() ? null : limpo;
+    }
 
 }

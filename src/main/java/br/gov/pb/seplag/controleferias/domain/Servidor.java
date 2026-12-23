@@ -20,6 +20,10 @@ public class Servidor {
 
     private String matricula;
     private String nome;
+    @Column(name = "email", length = 150)
+    private String email;
+    @Column(name = "telefone", length = 20)
+    private String telefone;
     private String cargo;
     private String lotacao;
     private Boolean operadorRaioX = false;

@@ -13,10 +13,10 @@ public interface AfastamentoRepository extends JpaRepository<Afastamento, Long> 
     // Método original preservado
     List<Afastamento> findByServidorId(Long servidorId);
 
-    // Novo motor: Busca apenas os afastamentos que pausam a contagem de férias dentro de um período específico
+    // Novo motor: Busca apenas os afastamentos que pausam a contagem de férias e se sobrepõem ao período específico
     @Query("SELECT a FROM Afastamento a WHERE a.servidor.id = :servidorId " +
             "AND a.tipo IN ('LICENCA_SEM_VENCIMENTO', 'FALTAS_NAO_JUSTIFICADAS', 'SUSPENSAO_DISCIPLINAR', 'LICENCA_TRATO_INTERESSE_PARTICULAR') " +
-            "AND a.dataInicio >= :inicio AND a.dataFim <= :fim")
+            "AND a.dataInicio <= :fim AND a.dataFim >= :inicio")
     List<Afastamento> findAfastamentosQuePausamContagem(
             @Param("servidorId") Long servidorId,
             @Param("inicio") LocalDate inicio,

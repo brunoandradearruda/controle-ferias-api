@@ -19,8 +19,7 @@ public interface PeriodoAquisitivoRepository extends JpaRepository<PeriodoAquisi
 
     // ---> NOVA REGRA: Consulta de Trava FIFO <---
 
-    // Adicione esta assinatura no seu PeriodoAquisitivoRepository
-    @Query("SELECT p FROM PeriodoAquisitivo p JOIN FETCH p.servidor WHERE p.saldoDias > 0 AND p.dataFim IS NOT NULL")
+    @Query("SELECT p FROM PeriodoAquisitivo p JOIN FETCH p.servidor s WHERE p.saldoDias > 0 AND p.dataFim IS NOT NULL AND s.ativo = true")
     List<PeriodoAquisitivo> findPeriodosComSaldoPendentes();
 
 

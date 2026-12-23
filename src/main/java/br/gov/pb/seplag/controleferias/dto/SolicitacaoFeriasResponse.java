@@ -13,9 +13,18 @@ public record SolicitacaoFeriasResponse(
         String status,
         String servidorNome,
         String numeroPbdoc,
+        String chefeImediato,
         String lotacao,
         String matricula,
-        Integer anoReferencia
+        Integer anoReferencia,
+        Boolean possuiAnexoAutorizacao,
+        String anexoAutorizacaoNome,
+        LocalDate dataInterrupcao,
+        Integer diasEfetivamenteGozados,
+        Integer diasDevolvidos,
+        String motivoInterrupcao,
+        String pbdocInterrupcao,
+        Integer saldoRestantePeriodo
 ) {
     public SolicitacaoFeriasResponse(SolicitacaoFerias entidade) {
         this(
@@ -29,6 +38,7 @@ public record SolicitacaoFeriasResponse(
                         ? entidade.getPeriodoAquisitivo().getServidor().getNome()
                         : "Não Informado",
                 entidade.getNumeroPbdoc(),
+                entidade.getChefeImediato(),
                 entidade.getPeriodoAquisitivo() != null && entidade.getPeriodoAquisitivo().getServidor() != null
                         ? java.util.Optional.ofNullable(entidade.getPeriodoAquisitivo().getServidor().getLotacao()).orElse("Não Informada")
                         : "Não Informada",
@@ -37,7 +47,15 @@ public record SolicitacaoFeriasResponse(
                         : "-",
 
                 // Extrai o ano de referência do período aquisitivo
-                entidade.getPeriodoAquisitivo() != null ? entidade.getPeriodoAquisitivo().getAnoReferencia() : null
+                entidade.getPeriodoAquisitivo() != null ? entidade.getPeriodoAquisitivo().getAnoReferencia() : null,
+                entidade.getAnexoAutorizacaoNome() != null && !entidade.getAnexoAutorizacaoNome().isBlank(),
+                entidade.getAnexoAutorizacaoNome(),
+                entidade.getDataInterrupcao(),
+                entidade.getDiasEfetivamenteGozados(),
+                entidade.getDiasDevolvidos(),
+                entidade.getMotivoInterrupcao(),
+                entidade.getPbdocInterrupcao(),
+                entidade.getPeriodoAquisitivo() != null ? entidade.getPeriodoAquisitivo().getSaldoDias() : null
         );
     }
 }

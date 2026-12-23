@@ -1,5 +1,6 @@
 package br.gov.pb.seplag.controleferias.domain;
 
+import com.fasterxml.jackson.annotation.JsonIgnore;
 import jakarta.persistence.*;
 import lombok.Data;
 import java.time.LocalDate;
@@ -13,6 +14,7 @@ public class OcorrenciaPeriodoAquisitivo {
     @GeneratedValue(strategy = GenerationType.IDENTITY)
     private Long id;
 
+    @JsonIgnore
     @ManyToOne(fetch = FetchType.LAZY)
     @JoinColumn(name = "periodo_aquisitivo_id", nullable = false)
     private PeriodoAquisitivo periodoAquisitivo;

@@ -31,4 +31,29 @@ public class SolicitacaoFerias {
     private Boolean abonoPecuniario;
     private String status;
     private String numeroPbdoc;
+
+    @Column(name = "chefe_imediato", length = 150)
+    private String chefeImediato;
+
+    @Column(name = "anexo_autorizacao_nome", length = 255)
+    private String anexoAutorizacaoNome;
+
+    @Column(name = "anexo_autorizacao_tamanho")
+    private Long anexoAutorizacaoTamanho;
+
+    // Rastreabilidade de interrupção (Art. 81 - LC 58/2003)
+    @Column(name = "data_interrupcao")
+    private LocalDate dataInterrupcao;
+
+    @Column(name = "dias_efetivamente_gozados")
+    private Integer diasEfetivamenteGozados;
+
+    @Column(name = "dias_devolvidos")
+    private Integer diasDevolvidos;
+
+    @Column(name = "motivo_interrupcao", columnDefinition = "TEXT")
+    private String motivoInterrupcao;
+
+    @Column(name = "pbdoc_interrupcao", length = 100)
+    private String pbdocInterrupcao;
 }
